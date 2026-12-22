@@ -8,7 +8,7 @@ change is decided by the compiler: an import is removed, replaced or made privat
 after a compile of the affected file (and its dependents, where relevant) shows it still
 works.
 
-`README.md` is the full documentation: the three stages, their exact definitions, how
+`README.md` is the full documentation: the stages, their exact definitions, how
 rebuilds are avoided (direct `lean` calls, shadow olean tree), how to run it, what is
 kept and why, and the known limits. Read it before changing the pipeline, and keep
 it up to date when behaviour changes. It is written for users of the scripts: keep it
@@ -43,6 +43,9 @@ This project must not use `lake shake`, in any form:
   `-D` options come from the command line, the environment and Lake's `.setup.json`
   files; run state lives in the target's `.lake/import-min`. Sphere-Packing appears only
   as an example run in the README and in `runs-sphere-packing/`.
+- The default is stage 3 (`private`) alone. Stages 1a (`implied`), 1b (`remove`) and 2
+  (`direct`) are for other goals (1a, 1b or 1a, 2), not steps before stage 3, which covers
+  them.
 - `impmin.py` is the single entry point. Stages 2 and 3 share one class (`Refine`);
   keep stage differences as settings there rather than splitting the code again.
 - `run` never edits the target's sources; only `apply` does.

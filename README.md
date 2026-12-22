@@ -11,19 +11,27 @@ For more details, see the AI-generated description following this sentence.
 ## What it does
 
 The scripts rewrite the import lines of a Lean 4 project that uses the module system
-(`module`, `public import`, `import`). They work in four stages, and every change is kept
-only if the compiler accepts it, without new errors and without new warnings.
+(`module`, `public import`, `import`). They work in stages, and every change is kept only if
+the compiler accepts it, without new errors and without new warnings.
 
 | Stage | Name | What it changes |
 |---|---|---|
-| 1a | `implied` | Drops imports that another import of the same file already provides. |
-| 1b | `remove` | Drops imports that the file and all files depending on it compile without. |
-| 2 | `direct` | Replaces imports that only pass other modules through by the modules actually used. |
-| 3 | `private` | Turns `public import` into `import` wherever the file still compiles. |
+| 1a (optional) | `implied` | Drops imports that another import of the same file already provides. |
+| 1b (optional) | `remove` | Drops imports that the file and all files depending on it compile without. |
+| 2 (optional) | `direct` | Replaces imports that only pass other modules through by the modules actually used. |
+| 3 | `private` | Does the same as stage 2 for public and private imports, and turns `public import` into `import` wherever the file still compiles. |
 
-Stages 1a and 1b lower the number of import lines. Stages 2 and 3 raise it again on
-purpose: each file then names the modules it uses instead of getting them through someone
-else's re-export. See [Example run](#example-run) for numbers.
+Which stages to run depends on the goal (commands under [Usage](#usage)):
+
+- **Fully minimised imports (default): only 3.** No import is redundant, none can be
+  replaced by what it imports, and no public import can be private, except for the lines the
+  scripts never change or have to keep (see below). Each file names the modules it uses, so
+  this can add import lines.
+- **Nothing newly private: 1a, 2.** Like the default, but no public import is made private,
+  and existing private imports are only dropped if they are redundant.
+- **Fewest import lines: 1a, 1b.** Lines are only deleted, never added or changed.
+
+Stages 1a, 1b and 2 are not needed before stage 3, which covers what they do.
 
 The scripts never change non-import lines, `meta import` lines, `import all` lines or the
 root file of the project, and they respect `lake shake`'s `shake:` annotations
@@ -65,22 +73,33 @@ python3 impmin.py apply STAGE                 # show what would change
 python3 impmin.py apply STAGE --apply --build # write the changes, then run lake build
 ```
 
-The full sequence:
+Fully minimised imports (default):
+
+```bash
+python3 impmin.py run private && python3 impmin.py apply private --apply --build
+```
+
+Nothing newly private:
+
+```bash
+python3 impmin.py run implied && python3 impmin.py apply implied --apply --build
+python3 impmin.py run direct  && python3 impmin.py apply direct  --apply --build
+```
+
+Fewest import lines:
 
 ```bash
 python3 impmin.py run implied && python3 impmin.py apply implied --apply --build
 python3 impmin.py run remove  && python3 impmin.py apply remove  --apply --build
-python3 impmin.py format --apply              # optional: sort import blocks Mathlib-style
-python3 impmin.py run direct  && python3 impmin.py apply direct  --apply --build
-python3 impmin.py run private && python3 impmin.py apply private --apply --build
-rm -rf .lake/import-min                       # clean up when done
 ```
+
+When done, `rm -rf .lake/import-min` removes everything the runs have written.
 
 Good to know:
 
 - **Start from a clean git state.** Then every stage can be reviewed with `git diff` and
   undone with `git checkout`.
-- **Build after every `apply`.** The next `run` needs an up-to-date build.
+- **Build after every `apply` and `format`.** The next `run` needs an up-to-date build.
 - **Do not run `lake build` while a run is unfinished.** The run uses a copy of the build
   that `lake build` would get out of sync with.
 - **Runs can be interrupted.** Ctrl-C is safe, and running the same command again
@@ -103,8 +122,8 @@ Other commands:
 
 | Command | Effect |
 |---|---|
-| `format [--apply]` | Sort and space import blocks the Mathlib way, without changing which modules are imported. |
-| `verify-diff [--table]` | Check that the project differs from `HEAD` only by deleted import lines (useful after stage 1, before `format`). |
+| `format [--apply]` | Sort and space import blocks the Mathlib way, without changing which modules are imported. Stages 2 and 3 already do this for the files they change. |
+| `verify-diff [--table]` | Check that the project differs from `HEAD` only by deleted import lines (useful after stages 1a and 1b, before `format`). |
 | `baseline` | Compile every file once, recording its time and warnings (runs automatically when needed). |
 | `selftest` | Check that the build copy works as intended. |
 
@@ -148,7 +167,8 @@ ignoring positions), e.g. "This simp argument is unused" when an import changes 
 
 If a stage finds no import set without a new warning, it keeps the file's imports as they
 were at the start of the stage. If even those do not work (the warning comes from a change
-in a file it imports), the run stops and names the file.
+in a file it imports), stage 1b undoes that change, and stages 2 and 3 stop and name the
+file.
 
 ## How it works
 
@@ -210,11 +230,12 @@ reaches `A` through a chain of public, non-`meta` imports and is at least as vis
 `import A`. Every file must see and re-export exactly the same modules afterwards.
 
 **Stage 1b (`remove`).** An import is dropped if the file and every file depending on it
-still compile without it. Nothing is ever added. After a file's removals are decided, the
-files depending on it, including the root file, are compiled again against its new
-`.olean`; if one fails, all removals of that file are undone. The root file catches
-clashes that no single file sees, such as an auto-named instance `instFoo_1` turning into
-`instFoo` and colliding with another module's `instFoo`.
+still compile without it. Nothing is ever added. A removal is tested right away on the files
+that see fewer modules because of it, and on the root file. All other files depending on it
+are compiled later, when it is their turn; if one fails then, the removals that cause it are
+undone and the files affected are processed again. The root file catches clashes that no
+single file sees, such as an auto-named instance `instFoo_1` turning into `instFoo` and
+colliding with another module's `instFoo`.
 
 **Stage 2 (`direct`).** For a file `D` with imports `C`:
 
@@ -255,16 +276,17 @@ removed or made private.
 
 ## Example run
 
-Sphere-Packing-Lean, 72 files, 4 workers:
+Sphere-Packing-Lean, 72 files, 4 workers, all four stages one after the other:
 
 | Stage | Import lines | Time |
 |---|---|---|
-| 1a `implied` | 265 → 162 | seconds |
-| 1b `remove` | 162 → 133 | about 10 minutes |
-| 2 `direct` | 133 → 157 | about 4 minutes |
+| 1a `implied` (optional) | 265 → 162 | seconds |
+| 1b `remove` (optional) | 162 → 133 | up to 10 minutes |
+| 2 `direct` (optional) | 133 → 157 | about 4 minutes |
 | 3 `private` | 157 → 243 | about 10 minutes |
 
-The first guess of stages 2 and 3 compiled for 63 of the 72 files.
+The first guess compiled for 63 of the 72 files in stage 2 and for 61 in stage 3. Running
+only stage 3 on the original project gave exactly the same final imports.
 
 ## License
 

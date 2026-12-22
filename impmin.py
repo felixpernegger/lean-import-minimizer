@@ -5,9 +5,12 @@ and writes them to work/STAGE/result.json without touching the sources; `apply S
 writes them into the sources.
 
 Stages:
-  implied   1a  drop imports implied by another import of the same file (graph only)
-  remove    1b  drop every import that the file and all its dependents compile without
-  direct    2   every import must itself provide something the file uses
+  implied   1a  (optional; stage 3 covers it) drop imports implied by another import of the
+                same file (graph only)
+  remove    1b  (optional; stage 3 covers it) drop every import that the file and all its
+                dependents compile without
+  direct    2   (optional; stage 3 covers it) every import must itself provide
+                something the file uses
   private   3   every import gets the weakest modifier that compiles
 
 Usage (global options go before the command):
@@ -42,10 +45,6 @@ sys.path.insert(0, HERE)
 
 STAGES = ("implied", "remove", "direct", "private")
 WORKERS = int(os.environ.get("IMPMIN_WORKERS", "4"))  # lean processes at once, globally
-# Stage 1b: after the removals of a file are decided, also compile every dependent whose
-# visible modules did not change (its olean inputs did). Costs one batch per file. The
-# root file is compiled at that point either way.
-FULL_DEPENDENT_CHECK = True
 ART_EXTS = (".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig", ".ilean")
 _IMPGRAPH = ("LEAN", "ROOT", "ROOT_MODULE", "Graph", "HeaderError", "body_sha", "file_flags",
              "mod_path", "new_source", "parse_line", "project_header", "project_modules",
@@ -510,6 +509,17 @@ def reset_shadow_module(mod):
             os.remove(d)
 
 
+def stash(mod):
+    """Like reset_shadow_module, but returns a backup dir for `restore`."""
+    bdir = f"{TMP}/backup/{new_tag()}"
+    base = f"{SHADOW}/{rel(mod)}"
+    os.makedirs(os.path.dirname(f"{bdir}/{rel(mod)}"), exist_ok=True)
+    for f in art_files(base):
+        os.link(f, f"{bdir}/{rel(mod)}{f[len(base):]}")
+    reset_shadow_module(mod)
+    return bdir
+
+
 def sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -713,6 +723,7 @@ class Stage:
             self.meta["orig"][m] = cur
             self.meta["flags"][m] = file_flags(mod_path(m))
             g.set_imports(m, [parse_line(t) for t in cur])
+        self.meta["blocked"] = [m for m in self.meta.get("blocked", []) if m not in mods]
         drop = {C for C in self.result
                 if C in mods or any(m in g.visible(C, "loose") for m in mods)}
         for C in drop:
@@ -898,10 +909,8 @@ class Stage:
         return r["ok"]
 
     def run_files(self, todo):
-        """Process `todo` one file after the other."""
-        for D in todo:
-            self.verify_sources()
-            self.finish(D, self.process_counted(D))
+        """Process every file of `todo` and `finish` it."""
+        raise NotImplementedError
 
     def process_counted(self, D):
         w0 = time.time()
@@ -995,13 +1004,23 @@ def used_modules(mod):
     return frozenset(used)
 
 
+class Undone(Exception):
+    """Remove.process: removals of earlier files were undone; `files` must be redone."""
+
+    def __init__(self, files):
+        super().__init__(f"{len(files)} files to redo")
+        self.files = files
+
+
 class Remove(Stage):
     """An import is removed if the file still compiles without it and every dependent
     still compiles. Nothing is ever added. `meta` and `import all` lines are kept.
 
-    Every file ends up compiled against the final state of what it imports: either
-    through an accepted removal, or (if nothing was removed but something it loads
-    changed) by recompiling it with its own imports."""
+    Right after a removal only the root file and the dependents that see fewer modules are
+    compiled. Every other dependent is compiled when its own turn comes: a file is always
+    compiled against the final state of what it imports, either through an accepted
+    removal or (if something it loads changed) with its own imports. If that fails, the
+    removals responsible are undone (`blame`, `undo`)."""
 
     name = "remove"
 
@@ -1015,6 +1034,57 @@ class Remove(Stage):
         self.dep_cache = {}  # (C, visible-tuple) -> result
         # files whose olean in the shadow is not the real build's any more
         self.changed = {D for D, st in self.result.items() if st.get("installed")}
+        self.blocked = set(self.meta.get("blocked", []))  # files whose removals were undone
+
+    def run_files(self, todo):
+        """One file after the other; files whose results were undone are done again."""
+        todo = list(todo)
+        while todo:
+            self.verify_sources()
+            try:
+                st = self.process_counted(todo[0])
+            except Undone as u:
+                todo = sorted(u.files.union(todo), key=lambda m: self.idx[m])
+                continue
+            self.finish(todo.pop(0), st)
+
+    def blame(self, C):
+        """C fails with its own imports against the processed files. Returns the files
+        whose removals to undo: one that is enough on its own if there is one, else all
+        that C loads. Tested by swapping in a file's olean from the real build."""
+        loaded = self.g.visible(C, "loose")
+        suspects = [B for B in reversed(self.order)
+                    if B in loaded and B in self.result and self.result[B]["removed"]]
+        for B in suspects:
+            bdir = stash(B)
+            try:
+                ok = self.compile(C)["ok"]
+            finally:
+                restore(B, bdir)
+            if ok:
+                return {B}
+        return set(suspects)
+
+    def undo(self, C, files, err):
+        """Undo all removals of `files` for good, and forget the results of every file that
+        loads one of them. Raises Undone."""
+        drop = {x for x in self.result
+                if x in files or files & self.g.visible(x, "loose")}
+        say(f"    {short(C)} fails with its own imports ({err[:100]}); undoing the removals of "
+            + " ".join(sorted(map(short, files))) + f" and redoing {len(drop)} files")
+        self.log(ev="undo", C=C, files=sorted(files), redo=sorted(drop), err=err)
+        self.blocked |= files
+        self.meta["blocked"] = sorted(self.blocked)
+        dump(self.meta, self.run_path)
+        for x in drop:
+            del self.result[x]
+        dump(self.result, self.result_path)
+        for x in drop:
+            self.g.set_imports(x, [parse_line(t) for t in self.meta["orig"][x]])
+            reset_shadow_module(x)
+        self.changed -= drop
+        self.dep_cache.clear()
+        raise Undone(drop)
 
     def vis(self, mod):
         return tuple(self.g.visible(mod, k) for k in ("strict", "meta", "loose"))
@@ -1118,7 +1188,7 @@ class Remove(Stage):
         reset_shadow_module(B)
         self.local_fail = {}  # removed line set -> error, for B itself
         orig = self.orig[B]
-        cands = [] if B in self.keep_all else \
+        cands = [] if B in self.keep_all or B in self.blocked else \
             [e for e in orig if not e["all"] and not e["meta"] and not e["keep"]]
         # The root file loads every file at once, so it also catches clashes between B and
         # files that no work file loads together with B (e.g. auto-named instances).
@@ -1140,6 +1210,12 @@ class Remove(Stage):
         own = None
         if refresh:
             if not res["own"]["ok"]:
+                for r in res.values():
+                    if r["outdir"]:
+                        shutil.rmtree(r["outdir"], ignore_errors=True)
+                files = self.blame(B)
+                if files:
+                    self.undo(B, files, res["own"]["err"])
                 raise RuntimeError(f"{B} no longer compiles with its own imports against the "
                                    f"processed files: {res['own']['err']}" +
                                    upstream_hint(res["own"]["err"]))
@@ -1167,21 +1243,15 @@ class Remove(Stage):
                     if ok:
                         accepted.append(x)
                         compiled = c
-        if accepted:
-            # the root file is always checked, the other dependents with FULL_DEPENDENT_CHECK
-            rest = [C for C in deps_before if C not in compiled and
-                    (FULL_DEPENDENT_CHECK or C == ROOT_MODULE)]
-            fail, _ = self.compile_deps(B, rest, None)
+        if accepted and ROOT_MODULE not in compiled:
+            fail, _ = self.compile_deps(B, [ROOT_MODULE], None)
             if fail:
-                say(f"    final check: dependent {fail} fails; all removals of {short(B)} "
-                    "rejected")
+                say(f"    {ROOT_MODULE} fails; all removals of {short(B)} rejected")
                 self.log(ev="final-reject", B=B, C=fail)
                 accepted = []
                 g.set_imports(B, orig)
                 if own is None:
                     reset_shadow_module(B)
-            elif rest:
-                say(f"    final check: the other {len(rest)} dependents compile")
         installed = bool(accepted)
         if not accepted and own is not None:
             shutil.rmtree(install(B, own), ignore_errors=True)
